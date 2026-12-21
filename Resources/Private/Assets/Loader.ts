@@ -3,6 +3,7 @@ import { defaultEvent } from './EventDispatcher';
 interface initLoaderOptions {
     callback?: Function;
     callbackMode?: 'always' | 'newJS' | 'newCSS';
+    onScriptError?: (element: Element) => void;
     rootElement?: HTMLElement | Document | DocumentFragment | HTMLTemplateElement;
     markup?: string;
 }
@@ -16,7 +17,7 @@ interface LoadOptions {
 }
 
 const head = document.head;
-const cache = {};
+const cache = new Map<string, Promise<Element>>();
 
 const dataLoader = 'data-loader';
 
@@ -25,6 +26,7 @@ const getBooleanData = (value: any) => (value === undefined || value === 'false'
 function initLoader({
     callback = () => {},
     callbackMode = 'always',
+    onScriptError,
     rootElement = document,
     markup = '',
 }: initLoaderOptions = {}) {
@@ -51,11 +53,8 @@ function initLoader({
         return;
     }
 
-    let collectedScripts: LoadOptions[] = [];
-    let collectedStyles: LoadOptions[] = [];
-    let eventsOnLoad: (string | undefined)[] = [];
     let hasOneDebug = false;
-    elements.forEach((element) => {
+    const entries = elements.map((element) => {
         const dataset = (element as HTMLElement).dataset;
         const useCache = !getBooleanData(dataset.noCache);
         const debug = getBooleanData(dataset.debug);
@@ -65,56 +64,66 @@ function initLoader({
         const mjs = decodeBase64Url(dataset.mjs, encodeUrls);
         const split = dataset.split || ',';
         const eventOnLoad = dataset.eventOnLoad;
-        eventsOnLoad.push(eventOnLoad);
         let scriptExecution = dataset.loader || false;
         if (scriptExecution !== 'async' && scriptExecution !== 'defer') {
             scriptExecution = false;
         }
-        const styles = css ? LoaderMap(split, css, 'css', useCache, debug) : false;
-        const modules = mjs ? LoaderMap(split, mjs, 'mjs', useCache, debug, scriptExecution) : false;
-        const scripts = js ? LoaderMap(split, js, 'js', useCache, debug, scriptExecution) : false;
-
-        if (styles) {
-            collectedStyles = [...collectedStyles, ...styles];
-        }
-        if (modules) {
-            collectedScripts = [...collectedScripts, ...modules];
-        }
-        if (scripts) {
-            collectedScripts = [...collectedScripts, ...scripts];
-        }
+        const styles = css ? LoaderMap(split, css, 'css', useCache, debug) : [];
+        const modules = mjs ? LoaderMap(split, mjs, 'mjs', useCache, debug, scriptExecution) : [];
+        const scripts = js ? LoaderMap(split, js, 'js', useCache, debug, scriptExecution) : [];
 
         if (debug) {
             hasOneDebug = true;
             console.log('LOADER: element setting', { styles, modules, scripts, eventOnLoad });
         }
+        return { element, eventOnLoad, styles, scripts: [...modules, ...scripts] };
     });
 
-    // unique arrays
-    eventsOnLoad = [...new Set(eventsOnLoad)].filter(Boolean);
-    const styles = uniqueyArrayByUrl(collectedStyles);
-    const scripts = uniqueyArrayByUrl(collectedScripts);
+    const styles = uniqueByUrl(entries.flatMap((entry) => entry.styles));
+    const scripts = uniqueByUrl(entries.flatMap((entry) => entry.scripts));
 
     if (hasOneDebug) {
-        console.log('LOADER: all settings', { styles, scripts, eventsOnLoad });
+        console.log('LOADER: all settings', { styles, scripts, entries });
     }
 
-    // Load styles and scripts
-    Loader(styles).then(() => {
-        // Run callback if there are no scripts
-        if ((!scripts.length && callbackMode === 'always') || callbackMode === 'newCSS') {
-            fireEvents(eventsOnLoad);
-            callback();
+    // Load both groups in parallel, but let only one of them trigger the callback.
+    const stylesReady = loadBatch(styles);
+    const scriptsReady = loadBatch(scripts);
+    const waitForStyles = callbackMode === 'newCSS' || (callbackMode === 'always' && !scripts.length);
+    const ready = waitForStyles ? stylesReady : scriptsReady;
+    ready.then((failed) => {
+        const events = new Set<string>();
+        for (const entry of entries) {
+            const files = waitForStyles ? entry.styles : entry.scripts;
+            if (files.some(({ url }) => failed.has(url))) {
+                if (!waitForStyles) {
+                    onScriptError?.(entry.element);
+                }
+                continue;
+            }
+            if (entry.eventOnLoad) {
+                events.add(entry.eventOnLoad);
+            }
         }
-    });
-    Loader(scripts).then(() => {
-        if (callbackMode === 'always' || callbackMode === 'newJS') {
-            fireEvents(eventsOnLoad);
-            callback();
-        }
+        events.forEach((name) => defaultEvent(name));
+        callback();
     });
 
     return { styles, scripts };
+}
+
+// Wait for every dependency, even if an earlier one failed. Direct Loader calls still reject.
+async function loadBatch(items: LoadOptions[]) {
+    const results = await Promise.allSettled(items.map(exec));
+    const failed = new Set<string>();
+    results.forEach((result, index) => {
+        if (result.status === 'rejected') {
+            const { url } = items[index];
+            failed.add(url);
+            console.error('LOADER: Failed to load', url, result.reason);
+        }
+    });
+    return failed;
 }
 
 function Loader(items: LoadOptions | LoadOptions[]) {
@@ -132,12 +141,12 @@ function LoaderMap(
     return items.split(split).map((url) => ({ url, type, useCache, debug, scriptExecution }));
 }
 
-function exec({ url, type, useCache, debug, scriptExecution }) {
+async function exec({ url, type, useCache, debug, scriptExecution }: LoadOptions) {
     if (!url) {
         throw new Error('LOADER: You must provide a url to load');
     }
 
-    const cacheEntry = cache[url];
+    const cacheEntry = cache.get(url);
 
     if (cacheEntry && useCache) {
         if (debug) {
@@ -150,7 +159,7 @@ function exec({ url, type, useCache, debug, scriptExecution }) {
         if (element) {
             const promise = Promise.resolve(element);
             if (useCache) {
-                cache[url] = promise;
+                cache.set(url, promise);
             }
             return promise;
         }
@@ -160,14 +169,23 @@ function exec({ url, type, useCache, debug, scriptExecution }) {
     const pending = appendAndLoad(element);
 
     if (useCache) {
-        cache[url] = pending;
+        cache.set(url, pending);
     }
 
-    return pending;
+    try {
+        return await pending;
+    } catch (error) {
+        // A failed tag must not look like a successful load on a subsequent request.
+        if (cache.get(url) === pending) {
+            cache.delete(url);
+        }
+        element.remove();
+        throw error;
+    }
 }
 
-function appendAndLoad(element) {
-    return new Promise(function (resolve, reject) {
+function appendAndLoad(element: HTMLElement & { readyState?: string; onreadystatechange?: (() => void) | null }) {
+    return new Promise<Element>(function (resolve, reject) {
         // Handle loading
         let done = false;
 
@@ -204,9 +222,6 @@ function getStyleByUrl(url: string) {
 }
 
 function createStyle({ url }: { url: string }) {
-    if (!url) {
-        return;
-    }
     const link = document.createElement('link');
     link.rel = 'stylesheet';
     link.href = url;
@@ -223,9 +238,6 @@ function createScript({
     type: 'js' | 'mjs';
     scriptExecution: 'async' | 'defer' | false;
 }) {
-    if (!url) {
-        return;
-    }
     const script = document.createElement('script');
     if (type === 'mjs') {
         script.type = 'module';
@@ -254,19 +266,13 @@ function getElements(rootElement: HTMLElement | Document | DocumentFragment | HT
     return elements;
 }
 
-function fireEvents(eventNames: string[]) {
-    eventNames.forEach((eventName) => {
-        defaultEvent(eventName);
-    });
-}
-
-function uniqueyArrayByUrl(arr: { url: string }[]) {
-    const urls: string[] = [];
-    return arr.filter((item) => {
-        if (urls.includes(item.url)) {
+function uniqueByUrl(items: LoadOptions[]) {
+    const urls = new Set<string>();
+    return items.filter(({ url }) => {
+        if (urls.has(url)) {
             return false;
         }
-        urls.push(item.url);
+        urls.add(url);
         return true;
     });
 }
