@@ -5,13 +5,14 @@ function defaultEvent(eventName, { bubbles = true, cancelable = true, composed =
 
 // Resources/Private/Assets/Loader.ts
 var head = document.head;
-var cache = {};
+var cache = /* @__PURE__ */ new Map();
 var dataLoader = "data-loader";
 var getBooleanData = (value) => value === void 0 || value === "false" ? false : true;
 function initLoader({
   callback = () => {
   },
   callbackMode = "always",
+  onScriptError,
   rootElement = document,
   markup = ""
 } = {}) {
@@ -30,11 +31,8 @@ function initLoader({
     }
     return;
   }
-  let collectedScripts = [];
-  let collectedStyles = [];
-  let eventsOnLoad = [];
   let hasOneDebug = false;
-  elements.forEach((element) => {
+  const entries = elements.map((element) => {
     const dataset = element.dataset;
     const useCache = !getBooleanData(dataset.noCache);
     const debug = getBooleanData(dataset.debug);
@@ -44,47 +42,58 @@ function initLoader({
     const mjs = decodeBase64Url(dataset.mjs, encodeUrls);
     const split = dataset.split || ",";
     const eventOnLoad = dataset.eventOnLoad;
-    eventsOnLoad.push(eventOnLoad);
     let scriptExecution = dataset.loader || false;
     if (scriptExecution !== "async" && scriptExecution !== "defer") {
       scriptExecution = false;
     }
-    const styles2 = css ? LoaderMap(split, css, "css", useCache, debug) : false;
-    const modules = mjs ? LoaderMap(split, mjs, "mjs", useCache, debug, scriptExecution) : false;
-    const scripts2 = js ? LoaderMap(split, js, "js", useCache, debug, scriptExecution) : false;
-    if (styles2) {
-      collectedStyles = [...collectedStyles, ...styles2];
-    }
-    if (modules) {
-      collectedScripts = [...collectedScripts, ...modules];
-    }
-    if (scripts2) {
-      collectedScripts = [...collectedScripts, ...scripts2];
-    }
+    const styles2 = css ? LoaderMap(split, css, "css", useCache, debug) : [];
+    const modules = mjs ? LoaderMap(split, mjs, "mjs", useCache, debug, scriptExecution) : [];
+    const scripts2 = js ? LoaderMap(split, js, "js", useCache, debug, scriptExecution) : [];
     if (debug) {
       hasOneDebug = true;
       console.log("LOADER: element setting", { styles: styles2, modules, scripts: scripts2, eventOnLoad });
     }
+    return { element, eventOnLoad, styles: styles2, scripts: [...modules, ...scripts2] };
   });
-  eventsOnLoad = [...new Set(eventsOnLoad)].filter(Boolean);
-  const styles = uniqueyArrayByUrl(collectedStyles);
-  const scripts = uniqueyArrayByUrl(collectedScripts);
+  const styles = uniqueByUrl(entries.flatMap((entry) => entry.styles));
+  const scripts = uniqueByUrl(entries.flatMap((entry) => entry.scripts));
   if (hasOneDebug) {
-    console.log("LOADER: all settings", { styles, scripts, eventsOnLoad });
+    console.log("LOADER: all settings", { styles, scripts, entries });
   }
-  Loader(styles).then(() => {
-    if (!scripts.length && callbackMode === "always" || callbackMode === "newCSS") {
-      fireEvents(eventsOnLoad);
-      callback();
+  const stylesReady = loadBatch(styles);
+  const scriptsReady = loadBatch(scripts);
+  const waitForStyles = callbackMode === "newCSS" || callbackMode === "always" && !scripts.length;
+  const ready = waitForStyles ? stylesReady : scriptsReady;
+  ready.then((failed) => {
+    const events = /* @__PURE__ */ new Set();
+    for (const entry of entries) {
+      const files = waitForStyles ? entry.styles : entry.scripts;
+      if (files.some(({ url }) => failed.has(url))) {
+        if (!waitForStyles) {
+          onScriptError?.(entry.element);
+        }
+        continue;
+      }
+      if (entry.eventOnLoad) {
+        events.add(entry.eventOnLoad);
+      }
     }
-  });
-  Loader(scripts).then(() => {
-    if (callbackMode === "always" || callbackMode === "newJS") {
-      fireEvents(eventsOnLoad);
-      callback();
-    }
+    events.forEach((name) => defaultEvent(name));
+    callback();
   });
   return { styles, scripts };
+}
+async function loadBatch(items) {
+  const results = await Promise.allSettled(items.map(exec));
+  const failed = /* @__PURE__ */ new Set();
+  results.forEach((result, index) => {
+    if (result.status === "rejected") {
+      const { url } = items[index];
+      failed.add(url);
+      console.error("LOADER: Failed to load", url, result.reason);
+    }
+  });
+  return failed;
 }
 function Loader(items) {
   return items instanceof Array ? Promise.all(items.map(exec)) : exec(items);
@@ -92,11 +101,11 @@ function Loader(items) {
 function LoaderMap(split, items, type, useCache = true, debug = false, scriptExecution = false) {
   return items.split(split).map((url) => ({ url, type, useCache, debug, scriptExecution }));
 }
-function exec({ url, type, useCache, debug, scriptExecution }) {
+async function exec({ url, type, useCache, debug, scriptExecution }) {
   if (!url) {
     throw new Error("LOADER: You must provide a url to load");
   }
-  const cacheEntry = cache[url];
+  const cacheEntry = cache.get(url);
   if (cacheEntry && useCache) {
     if (debug) {
       console.log("LOADER: cache hit", url);
@@ -107,7 +116,7 @@ function exec({ url, type, useCache, debug, scriptExecution }) {
     if (element2) {
       const promise = Promise.resolve(element2);
       if (useCache) {
-        cache[url] = promise;
+        cache.set(url, promise);
       }
       return promise;
     }
@@ -115,9 +124,17 @@ function exec({ url, type, useCache, debug, scriptExecution }) {
   const element = type === "css" ? createStyle({ url }) : createScript({ url, type, scriptExecution });
   const pending = appendAndLoad(element);
   if (useCache) {
-    cache[url] = pending;
+    cache.set(url, pending);
   }
-  return pending;
+  try {
+    return await pending;
+  } catch (error) {
+    if (cache.get(url) === pending) {
+      cache.delete(url);
+    }
+    element.remove();
+    throw error;
+  }
 }
 function appendAndLoad(element) {
   return new Promise(function(resolve, reject) {
@@ -140,9 +157,6 @@ function getStyleByUrl(url) {
   return document.querySelector(`link[href="${url}"]`);
 }
 function createStyle({ url }) {
-  if (!url) {
-    return;
-  }
   const link = document.createElement("link");
   link.rel = "stylesheet";
   link.href = url;
@@ -153,9 +167,6 @@ function createScript({
   type,
   scriptExecution
 }) {
-  if (!url) {
-    return;
-  }
   const script = document.createElement("script");
   if (type === "mjs") {
     script.type = "module";
@@ -174,18 +185,13 @@ function getElements(rootElement) {
   });
   return elements;
 }
-function fireEvents(eventNames) {
-  eventNames.forEach((eventName) => {
-    defaultEvent(eventName);
-  });
-}
-function uniqueyArrayByUrl(arr) {
-  const urls = [];
-  return arr.filter((item) => {
-    if (urls.includes(item.url)) {
+function uniqueByUrl(items) {
+  const urls = /* @__PURE__ */ new Set();
+  return items.filter(({ url }) => {
+    if (urls.has(url)) {
       return false;
     }
-    urls.push(item.url);
+    urls.add(url);
     return true;
   });
 }
